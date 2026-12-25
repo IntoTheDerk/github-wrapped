@@ -16,17 +16,32 @@ BATCH_SIZE = 3
 CONTEXT_BATCH_SIZE = 2
 SPLITTABLE_ERROR_TYPES = frozenset({'MAX_NODE_LIMIT_EXCEEDED', 'RESOURCE_LIMITS_EXCEEDED', 'TIMEOUT'})
 NON_SPLITTABLE_RE = re.compile(
-    r'\b(?:rate[-_ ]limit(?:ed)?|secondary rate|abuse|too many requests|429|'
-    r'auth(?:enticat\w*|oriz\w*)?|bad credentials|unauthorized|forbidden|401|403|'
-    r'insufficient[_ ]scopes?|could not resolve to a user|not[_ ]found|unknown user)\b',
+    r'\b(?:rate[-_ ]limit(?:ed)?|secondary rate|abuse|too many requests|'
+    r'http(?:/\d(?:\.\d)?)?\s+4\d\d|400|401|403|404|422|429|'
+    r'bad request|unprocessable(?: entity)?|'
+    r'auth(?:enticat\w*|oriz\w*)?|bad credentials|unauthorized|forbidden|'
+    r'insufficient[_ ]scopes?|could not resolve to a user|not[_ ]found|unknown user|'
+    r'connection reset|connection refused|connection closed|broken pipe|'
+    r'network is unreachable|no route to host|could not resolve host|no such host|'
+    r'name resolution|dns|tls|x509|certificate|ssl|dial tcp|i/o timeout|proxyconnect|'
+    r'context canceled|internal server error)\b',
     re.IGNORECASE,
 )
-SPLITTABLE_LIMIT_RE = re.compile(
+SPLITTABLE_GRAPHQL_LIMIT_RE = re.compile(
     r'\b(?:max_node_limit_exceeded|node limit|exceeds the maximum limit|'
     r'resource_limits_exceeded|resource limits?(?: for this query)? exceeded|'
     r'query (?:is )?(?:too large|too complex)|complexity limit|'
-    r'timeout|timed out|deadline exceeded|gateway timeout|504|'
+    r'timeout|timed out|deadline exceeded|gateway timeout|'
     r'this query requests up to \d+ possible nodes)\b',
+    re.IGNORECASE,
+)
+SPLITTABLE_CLI_LIMIT_RE = re.compile(
+    r'\b(?:http(?:/\d(?:\.\d)?)?\s+504|504\s+gateway\s+time-?out|'
+    r'max_node_limit_exceeded|resource_limits_exceeded|'
+    r'resource limits?(?: for this query)? exceeded|'
+    r'query (?:is )?(?:too large|too complex)|complexity limit|'
+    r'this query requests up to \d+ possible nodes|'
+    r'exceeds the maximum limit of \d+ nodes?)\b',
     re.IGNORECASE,
 )
 
@@ -100,8 +115,50 @@ def _collection_fields(include_context=False):
     return 'restrictedContributionsCount contributionCalendar { weeks { contributionDays { date contributionCount } } } ' + fields
 
 
+def _is_non_negative_int(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _validate_collection(collection):
+    if not isinstance(collection, dict):
+        raise ValueError('GitHub returned incomplete contribution data; no report was written.')
+    if not _is_non_negative_int(collection.get('restrictedContributionsCount')):
+        raise ValueError('GitHub returned incomplete contribution data; no report was written.')
+    calendar = collection.get('contributionCalendar')
+    if not isinstance(calendar, dict) or not isinstance(calendar.get('weeks'), list):
+        raise ValueError('GitHub returned incomplete contribution data; no report was written.')
+    for week in calendar['weeks']:
+        if not isinstance(week, dict) or not isinstance(week.get('contributionDays'), list):
+            raise ValueError('GitHub returned incomplete contribution data; no report was written.')
+        for day in week['contributionDays']:
+            if (
+                not isinstance(day, dict)
+                or not isinstance(day.get('date'), str)
+                or not _is_non_negative_int(day.get('contributionCount'))
+            ):
+                raise ValueError('GitHub returned incomplete contribution data; no report was written.')
+    for field in CATEGORIES.values():
+        rows = collection.get(field)
+        if not isinstance(rows, list):
+            raise ValueError('GitHub returned incomplete contribution data; no report was written.')
+        for row in rows:
+            if not isinstance(row, dict):
+                raise ValueError('GitHub returned incomplete contribution data; no report was written.')
+            repo = row.get('repository')
+            contributions = row.get('contributions')
+            if (
+                not isinstance(repo, dict)
+                or not isinstance(repo.get('nameWithOwner'), str)
+                or not isinstance(repo.get('isPrivate'), bool)
+                or not isinstance(repo.get('isFork'), bool)
+                or not isinstance(contributions, dict)
+                or not _is_non_negative_int(contributions.get('totalCount'))
+            ):
+                raise ValueError('GitHub returned incomplete contribution data; no report was written.')
+
+
 def _is_splittable_limit_text(text):
-    return bool(text and not NON_SPLITTABLE_RE.search(text) and SPLITTABLE_LIMIT_RE.search(text))
+    return bool(text and not NON_SPLITTABLE_RE.search(text) and SPLITTABLE_CLI_LIMIT_RE.search(text))
 
 
 def _is_splittable_graphql_errors(errors):
@@ -117,9 +174,22 @@ def _is_splittable_graphql_errors(errors):
         combined = f'{err_type or ""} {err_msg or ""}'
         if NON_SPLITTABLE_RE.search(combined):
             return False
-        if err_type not in SPLITTABLE_ERROR_TYPES and not SPLITTABLE_LIMIT_RE.search(err_msg or ''):
+        if err_type not in SPLITTABLE_ERROR_TYPES and not (err_type is None and SPLITTABLE_GRAPHQL_LIMIT_RE.search(err_msg or '')):
             return False
     return True
+
+
+def _check_graphql_errors(payload, allow_split=False):
+    if 'errors' not in payload or payload['errors'] is None:
+        return
+    errors = payload['errors']
+    if not isinstance(errors, list):
+        raise ValueError('GitHub returned an error or unknown user; no report was written.')
+    if not errors:
+        return
+    if allow_split and _is_splittable_graphql_errors(errors):
+        raise BatchLimitError('GitHub batched query hit a limit; retrying with smaller windows.')
+    raise ValueError('GitHub returned an error or unknown user; no report was written.')
 
 
 def _parse_graphql_response(result, allow_split=False):
@@ -127,15 +197,21 @@ def _parse_graphql_response(result, allow_split=False):
         if allow_split:
             stderr = result.stderr or ''
             stdout = result.stdout or ''
-            if not NON_SPLITTABLE_RE.search(stderr):
-                try:
-                    error_payload = json.loads(stdout)
-                except (json.JSONDecodeError, TypeError):
-                    error_payload = None
-                if isinstance(error_payload, dict) and error_payload.get('errors'):
-                    if _is_splittable_graphql_errors(error_payload['errors']):
-                        raise BatchLimitError('GitHub batched query hit a limit; retrying with smaller windows.')
-                elif _is_splittable_limit_text(f'{stderr}\n{stdout}'):
+            if not NON_SPLITTABLE_RE.search(f'{stderr}\n{stdout}'):
+                parsed = False
+                error_payload = None
+                if stdout.strip():
+                    try:
+                        error_payload = json.loads(stdout)
+                        parsed = True
+                    except (json.JSONDecodeError, TypeError):
+                        pass
+                if parsed:
+                    if isinstance(error_payload, dict):
+                        _check_graphql_errors(error_payload, allow_split=True)
+                        if _is_splittable_limit_text(stderr):
+                            raise BatchLimitError('GitHub batched query hit a limit; retrying with smaller windows.')
+                elif _is_splittable_limit_text(stderr):
                     raise BatchLimitError('GitHub batched query hit a limit; retrying with smaller windows.')
         raise ValueError('GitHub request failed. Check gh auth status, network connectivity, and account permissions. No report was written.')
     try:
@@ -144,11 +220,7 @@ def _parse_graphql_response(result, allow_split=False):
         raise ValueError('GitHub returned invalid JSON; no report was written.') from exc
     if not isinstance(raw, dict):
         raise ValueError('GitHub returned an error or unknown user; no report was written.')
-    errors = raw.get('errors')
-    if errors:
-        if allow_split and _is_splittable_graphql_errors(errors):
-            raise BatchLimitError('GitHub batched query hit a limit; retrying with smaller windows.')
-        raise ValueError('GitHub returned an error or unknown user; no report was written.')
+    _check_graphql_errors(raw, allow_split=allow_split and not NON_SPLITTABLE_RE.search(result.stderr or ''))
     data = raw.get('data')
     if not isinstance(data, dict) or not isinstance(data.get('user'), dict):
         raise ValueError('GitHub returned an error or unknown user; no report was written.')
@@ -161,7 +233,9 @@ def query_github(username, year, as_of, start_date=None, include_context=False):
     fields = _collection_fields(include_context)
     query = '''query($login:String!,$from:DateTime!,$to:DateTime!) { user(login:$login) { contributionsCollection(from:$from,to:$to) { ''' + fields + ' } } }'
     result = subprocess.run(['gh', 'api', 'graphql', '-f', 'query=' + query, '-f', 'login=' + username, '-f', 'from=' + start, '-f', 'to=' + end], capture_output=True, text=True)
-    return _parse_graphql_response(result, allow_split=False)
+    raw = _parse_graphql_response(result, allow_split=False)
+    _validate_collection(raw['data']['user'].get('contributionsCollection'))
+    return raw
 
 
 def query_github_batch(username, windows, include_context=False):
@@ -183,8 +257,9 @@ def query_github_batch(username, windows, include_context=False):
     responses = []
     for i in range(len(windows)):
         alias = f'y{i}'
-        if alias not in user or not isinstance(user[alias], dict):
+        if alias not in user:
             raise ValueError('GitHub returned incomplete batched contribution data; no report was written.')
+        _validate_collection(user[alias])
         responses.append({'data': {'user': {'contributionsCollection': user[alias]}}})
     return responses
 

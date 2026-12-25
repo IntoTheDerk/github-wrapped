@@ -192,12 +192,66 @@ class CollectorTests(unittest.TestCase):
             json.dumps({'data': {'user': {'y0': col, 'y1': None, 'y2': col}}}),
             json.dumps({'data': {'user': {'y0': col, 'y1': 'invalid', 'y2': col}}}),
             json.dumps({'data': {'user': {'y0': col, 'y1': col, 'y2': col}}, 'errors': [{'type': 'INTERNAL', 'message': 'partial failure'}]}),
+            json.dumps({'data': {'user': {'y0': col, 'y1': col, 'y2': col}}, 'errors': {}}),
+            json.dumps({'data': {'user': {'y0': col, 'y1': col, 'y2': col}}, 'errors': ''}),
+            json.dumps({'data': {'user': {'y0': col, 'y1': col, 'y2': col}}, 'errors': 0}),
+            json.dumps({'data': {'user': {'y0': col, 'y1': col, 'y2': col}}, 'errors': False}),
+            json.dumps({'data': {'user': {'y0': col, 'y1': col, 'y2': col}}, 'errors': 'boom'}),
         ]
         for payload in bad_payloads:
-            with self.subTest(payload=payload[:60]):
+            with self.subTest(payload=payload[:80]):
                 with patch.object(c.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, payload, '')) as run:
                     with self.assertRaises(ValueError):
                         c.collect_windows('tester', windows)
+                self.assertEqual(run.call_count, 1)
+
+    def test_malformed_errors_dict_with_empty_collections_preserves_force_output(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'report.json'
+            path.write_text('{"preserved": true}\n', encoding='utf-8')
+            payload = json.dumps({'data': {'user': {'y0': {}, 'y1': {}}}, 'errors': {}})
+            with patch.object(c.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, payload, '')) as run:
+                with self.assertRaises(SystemExit) as exc:
+                    c.main(['--username', 'tester', '--from', '2024-01-01', '--to', '2025-12-31', '--force', '--output', str(path)])
+            self.assertEqual(exc.exception.code, 1)
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(path.read_text(encoding='utf-8'), '{"preserved": true}\n')
+
+    def test_incomplete_collections_fail_closed(self):
+        windows = list(c.year_windows(date(2024, 1, 1), date(2025, 12, 31)))
+        col = self._window_collection(10)
+        missing_calendar = dict(col)
+        del missing_calendar['contributionCalendar']
+        missing_weeks = dict(col, contributionCalendar={})
+        missing_restricted = dict(col)
+        del missing_restricted['restrictedContributionsCount']
+        bool_restricted = dict(col, restrictedContributionsCount=True)
+        missing_category = dict(col)
+        del missing_category[c.CATEGORIES['reviews']]
+        missing_fork = dict(col)
+        missing_fork[c.CATEGORIES['commits']] = [{'repository': {'nameWithOwner': 'example/a', 'isPrivate': False}, 'contributions': {'totalCount': 1}}]
+        batched_cases = [
+            ('empty_collections_no_errors', json.dumps({'data': {'user': {'y0': {}, 'y1': {}}}})),
+            ('missing_calendar', json.dumps({'data': {'user': {'y0': col, 'y1': missing_calendar}}})),
+            ('missing_weeks', json.dumps({'data': {'user': {'y0': col, 'y1': missing_weeks}}})),
+            ('missing_restricted', json.dumps({'data': {'user': {'y0': col, 'y1': missing_restricted}}})),
+            ('bool_restricted', json.dumps({'data': {'user': {'y0': col, 'y1': bool_restricted}}})),
+            ('missing_category', json.dumps({'data': {'user': {'y0': col, 'y1': missing_category}}})),
+            ('missing_is_fork', json.dumps({'data': {'user': {'y0': col, 'y1': missing_fork}}})),
+        ]
+        for name, payload in batched_cases:
+            with self.subTest(case=name):
+                with patch.object(c.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, payload, '')) as run:
+                    with self.assertRaises(ValueError):
+                        c.collect_windows('tester', windows)
+                self.assertEqual(run.call_count, 1)
+
+        single_window = list(c.year_windows(date(2025, 1, 1), date(2025, 12, 31)))
+        for name, bad in [('empty', {}), ('missing_calendar', missing_calendar), ('missing_category', missing_category)]:
+            with self.subTest(single=name):
+                with patch.object(c.subprocess, 'run', return_value=self._single_reply(bad)) as run:
+                    with self.assertRaises(ValueError):
+                        c.collect_windows('tester', single_window)
                 self.assertEqual(run.call_count, 1)
 
     def test_resource_limit_splits_recursively_to_single_year_and_discards_partial_data(self):
@@ -244,6 +298,16 @@ class CollectorTests(unittest.TestCase):
             ('non_dict_json', subprocess.CompletedProcess([], 0, '[]', '')),
             ('missing_data', subprocess.CompletedProcess([], 0, json.dumps({'data': None}), '')),
             ('stderr_403_stdout_limit', subprocess.CompletedProcess([], 1, json.dumps({'errors': [{'type': 'RESOURCE_LIMITS_EXCEEDED', 'message': 'Resource limits exceeded'}]}), 'gh: HTTP 403')),
+            ('http_400_malformed_stdout_timeout', subprocess.CompletedProcess([], 1, '{not json timeout', 'gh: HTTP 400: Bad Request')),
+            ('http_404_not_found', subprocess.CompletedProcess([], 1, '', 'gh: HTTP 404: Not Found')),
+            ('http_422_unprocessable', subprocess.CompletedProcess([], 1, '', 'gh: HTTP 422: Unprocessable Entity')),
+            ('connection_reset_port_504', subprocess.CompletedProcess([], 1, '', 'connection reset by peer on 127.0.0.1:504')),
+            ('dns_error_with_timeout', subprocess.CompletedProcess([], 1, '', 'Post https://api.github.com/graphql: dial tcp: lookup api.github.com: no such host timeout')),
+            ('tls_error_with_timeout', subprocess.CompletedProcess([], 1, '', 'tls: handshake timeout')),
+            ('connection_refused_port_504', subprocess.CompletedProcess([], 1, '', 'dial tcp 127.0.0.1:504: connect: connection refused')),
+            ('malformed_stdout_timeout_empty_stderr', subprocess.CompletedProcess([], 1, '{corrupt timeout 504 Gateway Timeout', '')),
+            ('nonzero_malformed_errors_dict_with_504', subprocess.CompletedProcess([], 1, json.dumps({'errors': {}}), 'gh: HTTP 504: Gateway Timeout')),
+            ('non_splittable_type_with_timeout_msg', subprocess.CompletedProcess([], 0, json.dumps({'errors': [{'type': 'INTERNAL', 'message': 'timeout'}]}), '')),
         ]
         for name, reply in cases:
             with self.subTest(case=name):
@@ -297,13 +361,20 @@ class CollectorTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / 'batched.json'
+            seq_path = Path(d) / 'sequential.json'
             real_resolve = c.resolve_period
             with patch.object(c, 'resolve_period', side_effect=lambda *args, **kwargs: real_resolve(*args, today=date(2025, 12, 31), **kwargs)):
                 with patch.object(c.subprocess, 'run', side_effect=fake_run) as run:
                     c.main(['--username', 'tester', '--from', '2021-01-01', '--to', '2026-06-30', '--scope', 'all', '--include-context', '--output', str(path)])
+                with patch.object(c, 'BATCH_SIZE', 1), patch.object(c, 'CONTEXT_BATCH_SIZE', 1):
+                    with patch.object(c.subprocess, 'run', side_effect=fake_run) as seq_run:
+                        c.main(['--username', 'tester', '--from', '2021-01-01', '--to', '2026-06-30', '--scope', 'all', '--include-context', '--output', str(seq_path)])
             self.assertEqual(run.call_count, 3)
+            self.assertEqual(seq_run.call_count, 5)
             actual_json = path.read_text(encoding='utf-8')
+            seq_json = seq_path.read_text(encoding='utf-8')
             self.assertEqual(actual_json, expected_json)
+            self.assertEqual(actual_json, seq_json)
             parsed = json.loads(actual_json)
             self.assertTrue(parsed['coverage']['repository_limit_reached'])
             self.assertTrue(parsed['coverage']['restricted_details_missing'])
@@ -317,12 +388,15 @@ class CollectorTests(unittest.TestCase):
                 script = (
                     f"import fs from 'node:fs'; import assert from 'node:assert/strict';"
                     f"import {{sanitize, buildHtml}} from {json.dumps(render_mjs.as_uri())};"
-                    f"const data = JSON.parse(fs.readFileSync({json.dumps(str(path))}, 'utf8'));"
-                    f"const html = buildHtml(sanitize(data));"
-                    f"assert.ok(html.includes('2021–2026'));"
-                    f"assert.ok(html.includes('truncated'));"
-                    f"assert.ok(html.includes('restricted by GitHub'));"
-                    f"assert.ok(html.includes('2025-12-31'));"
+                    f"const batched = JSON.parse(fs.readFileSync({json.dumps(str(path))}, 'utf8'));"
+                    f"const sequential = JSON.parse(fs.readFileSync({json.dumps(str(seq_path))}, 'utf8'));"
+                    f"const batchedHtml = buildHtml(sanitize(batched));"
+                    f"const sequentialHtml = buildHtml(sanitize(sequential));"
+                    f"assert.strictEqual(batchedHtml, sequentialHtml);"
+                    f"assert.ok(batchedHtml.includes('2021–2026'));"
+                    f"assert.ok(batchedHtml.includes('truncated'));"
+                    f"assert.ok(batchedHtml.includes('restricted by GitHub'));"
+                    f"assert.ok(batchedHtml.includes('2025-12-31'));"
                 )
                 proc = subprocess.run(['node', '--input-type=module', '-e', script], capture_output=True, text=True)
                 self.assertEqual(proc.returncode, 0, proc.stderr)
