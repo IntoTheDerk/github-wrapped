@@ -100,8 +100,13 @@ class CollectorTests(unittest.TestCase):
             repo['repositoryTopics'] = {'nodes': [{'topic': {'name': name}} for name in topics]}
         c_data[c.CATEGORIES['commits']].append({'repository': repo, 'contributions': {'totalCount': commits}})
         for idx in range(extra_repos):
+            extra_repo = {'nameWithOwner': f'example/repo-{idx:03d}', 'isPrivate': False, 'isFork': False}
+            if languages is not None:
+                extra_repo['languages'] = {'nodes': []}
+            if topics is not None:
+                extra_repo['repositoryTopics'] = {'nodes': []}
             c_data[c.CATEGORIES['commits']].append({
-                'repository': {'nameWithOwner': f'example/repo-{idx:03d}', 'isPrivate': False, 'isFork': False},
+                'repository': extra_repo,
                 'contributions': {'totalCount': 1},
             })
         return c_data
@@ -176,8 +181,8 @@ class CollectorTests(unittest.TestCase):
             self.assertIn('languages(first:5)', query)
             self.assertIn('repositoryTopics(first:10)', query)
             if count == 1:
-                return self._single_reply(self._window_collection(1))
-            return self._batched_reply([self._window_collection(1) for _ in range(count)])
+                return self._single_reply(self._window_collection(1, languages=[], topics=[]))
+            return self._batched_reply([self._window_collection(1, languages=[], topics=[]) for _ in range(count)])
 
         with patch.object(c.subprocess, 'run', side_effect=fake_context):
             context_raws = c.collect_windows('tester', windows, include_context=True)
@@ -216,6 +221,87 @@ class CollectorTests(unittest.TestCase):
             self.assertEqual(exc.exception.code, 1)
             self.assertEqual(run.call_count, 1)
             self.assertEqual(path.read_text(encoding='utf-8'), '{"preserved": true}\n')
+
+    def test_errors_null_with_valid_data_fails_closed_and_preserves_force_output(self):
+        col = self._window_collection(10)
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'report.json'
+            path.write_text('{"preserved": true}\n', encoding='utf-8')
+            batched_payload = json.dumps({'data': {'user': {'y0': col, 'y1': col, 'y2': col}}, 'errors': None})
+            with patch.object(c.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, batched_payload, '')) as run:
+                with self.assertRaises(SystemExit) as exc:
+                    c.main(['--username', 'tester', '--from', '2023-01-01', '--to', '2025-12-31', '--force', '--output', str(path)])
+            self.assertEqual(exc.exception.code, 1)
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(path.read_text(encoding='utf-8'), '{"preserved": true}\n')
+
+            single_payload = json.dumps({'data': {'user': {'contributionsCollection': col}}, 'errors': None})
+            with patch.object(c.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, single_payload, '')) as run:
+                with self.assertRaises(SystemExit) as exc:
+                    c.main(['--username', 'tester', '--year', '2025', '--force', '--output', str(path)])
+            self.assertEqual(exc.exception.code, 1)
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(path.read_text(encoding='utf-8'), '{"preserved": true}\n')
+
+    def test_limit_error_with_400_in_partial_data_still_splits(self):
+        windows = list(c.year_windows(date(2023, 1, 1), date(2025, 12, 31)))
+        by_start = {
+            '2023-01-01T00:00:00Z': self._window_collection(11),
+            '2024-01-01T00:00:00Z': self._window_collection(22),
+            '2025-01-01T00:00:00Z': self._window_collection(33),
+        }
+        partial = self._window_collection(400, month='2023-01', day_count=400)
+        limit_payload = json.dumps({
+            'data': {'user': {'y0': partial}},
+            'errors': [{'type': 'MAX_NODE_LIMIT_EXCEEDED', 'message': 'This query requests up to 600000 possible nodes which exceeds the maximum limit of 500000.'}],
+        })
+        for returncode in (1, 0):
+            with self.subTest(returncode=returncode):
+                seen_counts = []
+
+                def fake_run(command, capture_output=True, text=True):
+                    query = self._command_var(command, 'query')
+                    count = query.count('contributionsCollection(')
+                    seen_counts.append(count)
+                    if count == 3:
+                        return subprocess.CompletedProcess([], returncode, limit_payload, '')
+                    if count == 2:
+                        return self._batched_reply([by_start[self._command_var(command, f'from{i}')] for i in range(count)])
+                    return self._single_reply(by_start[self._command_var(command, 'from')])
+
+                with patch.object(c.subprocess, 'run', side_effect=fake_run):
+                    raws = c.collect_windows('tester', windows)
+                self.assertEqual(seen_counts, [3, 1, 2])
+                counts = [r['data']['user']['contributionsCollection'][c.CATEGORIES['commits']][0]['contributions']['totalCount'] for r in raws]
+                self.assertEqual(counts, [11, 22, 33])
+
+    def test_include_context_missing_or_invalid_fields_fail_closed(self):
+        valid = self._window_collection(10, languages=['Python'], topics=['cli'])
+        missing_languages = self._window_collection(10, topics=['cli'])
+        missing_topics = self._window_collection(10, languages=['Python'])
+        bad_languages_nodes = self._window_collection(10, languages=['Python'], topics=['cli'])
+        bad_languages_nodes[c.CATEGORIES['commits']][0]['repository']['languages'] = {'nodes': [None]}
+        bad_topics_nodes = self._window_collection(10, languages=['Python'], topics=['cli'])
+        bad_topics_nodes[c.CATEGORIES['commits']][0]['repository']['repositoryTopics'] = {'nodes': [{'topic': None}]}
+        bad_cases = [
+            ('missing_languages', missing_languages),
+            ('missing_topics', missing_topics),
+            ('bad_languages_nodes', bad_languages_nodes),
+            ('bad_topics_nodes', bad_topics_nodes),
+        ]
+        batched_windows = list(c.year_windows(date(2024, 1, 1), date(2025, 12, 31)))
+        single_window = list(c.year_windows(date(2025, 1, 1), date(2025, 12, 31)))
+        for name, bad in bad_cases:
+            with self.subTest(path='batched', case=name):
+                with patch.object(c.subprocess, 'run', return_value=self._batched_reply([valid, bad])) as run:
+                    with self.assertRaises(ValueError):
+                        c.collect_windows('tester', batched_windows, include_context=True)
+                self.assertEqual(run.call_count, 1)
+            with self.subTest(path='single', case=name):
+                with patch.object(c.subprocess, 'run', return_value=self._single_reply(bad)) as run:
+                    with self.assertRaises(ValueError):
+                        c.collect_windows('tester', single_window, include_context=True)
+                self.assertEqual(run.call_count, 1)
 
     def test_incomplete_collections_fail_closed(self):
         windows = list(c.year_windows(date(2024, 1, 1), date(2025, 12, 31)))

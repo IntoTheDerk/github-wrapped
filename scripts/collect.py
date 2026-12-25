@@ -119,7 +119,7 @@ def _is_non_negative_int(value):
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
-def _validate_collection(collection):
+def _validate_collection(collection, include_context=False):
     if not isinstance(collection, dict):
         raise ValueError('GitHub returned incomplete contribution data; no report was written.')
     if not _is_non_negative_int(collection.get('restrictedContributionsCount')):
@@ -155,6 +155,23 @@ def _validate_collection(collection):
                 or not _is_non_negative_int(contributions.get('totalCount'))
             ):
                 raise ValueError('GitHub returned incomplete contribution data; no report was written.')
+            if include_context:
+                languages = repo.get('languages')
+                topics = repo.get('repositoryTopics')
+                if (
+                    not isinstance(languages, dict)
+                    or not isinstance(languages.get('nodes'), list)
+                    or any(not isinstance(node, dict) or not isinstance(node.get('name'), str) for node in languages['nodes'])
+                    or not isinstance(topics, dict)
+                    or not isinstance(topics.get('nodes'), list)
+                    or any(
+                        not isinstance(node, dict)
+                        or not isinstance(node.get('topic'), dict)
+                        or not isinstance(node['topic'].get('name'), str)
+                        for node in topics['nodes']
+                    )
+                ):
+                    raise ValueError('GitHub returned incomplete contribution data; no report was written.')
 
 
 def _is_splittable_limit_text(text):
@@ -180,7 +197,7 @@ def _is_splittable_graphql_errors(errors):
 
 
 def _check_graphql_errors(payload, allow_split=False):
-    if 'errors' not in payload or payload['errors'] is None:
+    if 'errors' not in payload:
         return
     errors = payload['errors']
     if not isinstance(errors, list):
@@ -197,7 +214,7 @@ def _parse_graphql_response(result, allow_split=False):
         if allow_split:
             stderr = result.stderr or ''
             stdout = result.stdout or ''
-            if not NON_SPLITTABLE_RE.search(f'{stderr}\n{stdout}'):
+            if not NON_SPLITTABLE_RE.search(stderr):
                 parsed = False
                 error_payload = None
                 if stdout.strip():
@@ -211,7 +228,7 @@ def _parse_graphql_response(result, allow_split=False):
                         _check_graphql_errors(error_payload, allow_split=True)
                         if _is_splittable_limit_text(stderr):
                             raise BatchLimitError('GitHub batched query hit a limit; retrying with smaller windows.')
-                elif _is_splittable_limit_text(stderr):
+                elif not NON_SPLITTABLE_RE.search(stdout) and _is_splittable_limit_text(stderr):
                     raise BatchLimitError('GitHub batched query hit a limit; retrying with smaller windows.')
         raise ValueError('GitHub request failed. Check gh auth status, network connectivity, and account permissions. No report was written.')
     try:
@@ -234,7 +251,7 @@ def query_github(username, year, as_of, start_date=None, include_context=False):
     query = '''query($login:String!,$from:DateTime!,$to:DateTime!) { user(login:$login) { contributionsCollection(from:$from,to:$to) { ''' + fields + ' } } }'
     result = subprocess.run(['gh', 'api', 'graphql', '-f', 'query=' + query, '-f', 'login=' + username, '-f', 'from=' + start, '-f', 'to=' + end], capture_output=True, text=True)
     raw = _parse_graphql_response(result, allow_split=False)
-    _validate_collection(raw['data']['user'].get('contributionsCollection'))
+    _validate_collection(raw['data']['user'].get('contributionsCollection'), include_context=include_context)
     return raw
 
 
@@ -259,7 +276,7 @@ def query_github_batch(username, windows, include_context=False):
         alias = f'y{i}'
         if alias not in user:
             raise ValueError('GitHub returned incomplete batched contribution data; no report was written.')
-        _validate_collection(user[alias])
+        _validate_collection(user[alias], include_context=include_context)
         responses.append({'data': {'user': {'contributionsCollection': user[alias]}}})
     return responses
 
