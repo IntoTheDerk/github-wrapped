@@ -215,7 +215,7 @@ def _parse_graphql_response(result, allow_split=False):
             stderr = result.stderr or ''
             stdout = result.stdout or ''
             if not NON_SPLITTABLE_RE.search(stderr):
-                if stdout.strip():
+                if stdout:
                     try:
                         error_payload = json.loads(stdout)
                     except (json.JSONDecodeError, TypeError):

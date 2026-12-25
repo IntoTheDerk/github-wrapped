@@ -388,6 +388,18 @@ class CollectorTests(unittest.TestCase):
                 c.collect_windows('tester', windows)
         self.assertEqual(run.call_count, 1)
 
+    def test_nonzero_whitespace_stdout_with_504_fails_closed(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'report.json'
+            path.write_text('{"preserved": true}\n', encoding='utf-8')
+            reply = subprocess.CompletedProcess([], 1, '\n', 'gh: HTTP 504: Gateway Timeout')
+            with patch.object(c.subprocess, 'run', return_value=reply) as run:
+                with self.assertRaises(SystemExit) as exc:
+                    c.main(['--username', 'tester', '--from', '2023-01-01', '--to', '2025-12-31', '--force', '--output', str(path)])
+            self.assertEqual(exc.exception.code, 1)
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(path.read_text(encoding='utf-8'), '{"preserved": true}\n')
+
     def test_empty_stdout_with_504_still_splits_and_succeeds(self):
         windows = list(c.year_windows(date(2024, 1, 1), date(2025, 12, 31)))
         by_start = {
