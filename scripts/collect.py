@@ -12,6 +12,27 @@ import sys
 
 CATEGORIES = {'commits': 'commitContributionsByRepository', 'pull_requests': 'pullRequestContributionsByRepository', 'issues': 'issueContributionsByRepository', 'reviews': 'pullRequestReviewContributionsByRepository'}
 ALIASES = {'prs': 'pull_requests', 'repos': 'repositories'}
+BATCH_SIZE = 3
+CONTEXT_BATCH_SIZE = 2
+SPLITTABLE_ERROR_TYPES = frozenset({'MAX_NODE_LIMIT_EXCEEDED', 'RESOURCE_LIMITS_EXCEEDED', 'TIMEOUT'})
+NON_SPLITTABLE_RE = re.compile(
+    r'\b(?:rate[-_ ]limit(?:ed)?|secondary rate|abuse|too many requests|429|'
+    r'auth(?:enticat\w*|oriz\w*)?|bad credentials|unauthorized|forbidden|401|403|'
+    r'insufficient[_ ]scopes?|could not resolve to a user|not[_ ]found|unknown user)\b',
+    re.IGNORECASE,
+)
+SPLITTABLE_LIMIT_RE = re.compile(
+    r'\b(?:max_node_limit_exceeded|node limit|exceeds the maximum limit|'
+    r'resource_limits_exceeded|resource limits?(?: for this query)? exceeded|'
+    r'query (?:is )?(?:too large|too complex)|complexity limit|'
+    r'timeout|timed out|deadline exceeded|gateway timeout|504|'
+    r'this query requests up to \d+ possible nodes)\b',
+    re.IGNORECASE,
+)
+
+
+class BatchLimitError(ValueError):
+    """Raised when a batched GraphQL request hits a splittable limit or timeout."""
 
 def matches(value, patterns):
     return any(fnmatch.fnmatchcase(value.lower(), p.lower()) for p in patterns)
@@ -73,22 +94,119 @@ def normalize(raw, username, year, as_of, scope='public', include=(), exclude=()
     return dict(username=username, year=year, as_of=as_of, scope=scope, categories=sorted(categories), coverage=dict(repository_limit_reached=repository_limit_reached, restricted_details_missing=bool(restricted and scope != 'public'), calendar_included=bool(monthly), filtered=filtered), metrics=metrics, repositories=sorted(repos.values(), key=lambda r: (-sum(r[k] for k in CATEGORIES), r['name'])), monthly=monthly, notes=notes)
 
 
-def query_github(username, year, as_of, start_date=None, include_context=False):
-    start = f'{start_date or str(year) + "-01-01"}T00:00:00Z'
-    end = f'{as_of}T23:59:59Z'
+def _collection_fields(include_context=False):
     context = 'languages(first:5) { nodes { name } } repositoryTopics(first:10) { nodes { topic { name } } }' if include_context else ''
     fields = ' '.join(f'{field}(maxRepositories:100) {{ repository {{ nameWithOwner isPrivate isFork {context} }} contributions {{ totalCount }} }}' for field in CATEGORIES.values())
-    query = '''query($login:String!,$from:DateTime!,$to:DateTime!) { user(login:$login) { contributionsCollection(from:$from,to:$to) { restrictedContributionsCount contributionCalendar { weeks { contributionDays { date contributionCount } } } ''' + fields + ' } } }'
-    result = subprocess.run(['gh', 'api', 'graphql', '-f', 'query=' + query, '-f', 'login=' + username, '-f', 'from=' + start, '-f', 'to=' + end], capture_output=True, text=True)
+    return 'restrictedContributionsCount contributionCalendar { weeks { contributionDays { date contributionCount } } } ' + fields
+
+
+def _is_splittable_limit_text(text):
+    return bool(text and not NON_SPLITTABLE_RE.search(text) and SPLITTABLE_LIMIT_RE.search(text))
+
+
+def _is_splittable_graphql_errors(errors):
+    if not isinstance(errors, list) or not errors:
+        return False
+    for err in errors:
+        if not isinstance(err, dict):
+            return False
+        err_type = err.get('type')
+        err_msg = err.get('message')
+        if (err_type is not None and not isinstance(err_type, str)) or (err_msg is not None and not isinstance(err_msg, str)):
+            return False
+        combined = f'{err_type or ""} {err_msg or ""}'
+        if NON_SPLITTABLE_RE.search(combined):
+            return False
+        if err_type not in SPLITTABLE_ERROR_TYPES and not SPLITTABLE_LIMIT_RE.search(err_msg or ''):
+            return False
+    return True
+
+
+def _parse_graphql_response(result, allow_split=False):
     if result.returncode:
+        if allow_split:
+            stderr = result.stderr or ''
+            stdout = result.stdout or ''
+            if not NON_SPLITTABLE_RE.search(stderr):
+                try:
+                    error_payload = json.loads(stdout)
+                except (json.JSONDecodeError, TypeError):
+                    error_payload = None
+                if isinstance(error_payload, dict) and error_payload.get('errors'):
+                    if _is_splittable_graphql_errors(error_payload['errors']):
+                        raise BatchLimitError('GitHub batched query hit a limit; retrying with smaller windows.')
+                elif _is_splittable_limit_text(f'{stderr}\n{stdout}'):
+                    raise BatchLimitError('GitHub batched query hit a limit; retrying with smaller windows.')
         raise ValueError('GitHub request failed. Check gh auth status, network connectivity, and account permissions. No report was written.')
     try:
         raw = json.loads(result.stdout)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, TypeError) as exc:
         raise ValueError('GitHub returned invalid JSON; no report was written.') from exc
-    if raw.get('errors') or not raw.get('data', {}).get('user'):
+    if not isinstance(raw, dict):
+        raise ValueError('GitHub returned an error or unknown user; no report was written.')
+    errors = raw.get('errors')
+    if errors:
+        if allow_split and _is_splittable_graphql_errors(errors):
+            raise BatchLimitError('GitHub batched query hit a limit; retrying with smaller windows.')
+        raise ValueError('GitHub returned an error or unknown user; no report was written.')
+    data = raw.get('data')
+    if not isinstance(data, dict) or not isinstance(data.get('user'), dict):
         raise ValueError('GitHub returned an error or unknown user; no report was written.')
     return raw
+
+
+def query_github(username, year, as_of, start_date=None, include_context=False):
+    start = f'{start_date or str(year) + "-01-01"}T00:00:00Z'
+    end = f'{as_of}T23:59:59Z'
+    fields = _collection_fields(include_context)
+    query = '''query($login:String!,$from:DateTime!,$to:DateTime!) { user(login:$login) { contributionsCollection(from:$from,to:$to) { ''' + fields + ' } } }'
+    result = subprocess.run(['gh', 'api', 'graphql', '-f', 'query=' + query, '-f', 'login=' + username, '-f', 'from=' + start, '-f', 'to=' + end], capture_output=True, text=True)
+    return _parse_graphql_response(result, allow_split=False)
+
+
+def query_github_batch(username, windows, include_context=False):
+    if not windows:
+        return []
+    if len(windows) == 1:
+        window_start, window_end = windows[0]
+        return [query_github(username, window_start.year, str(window_end), str(window_start), **({'include_context': True} if include_context else {}))]
+    fields = _collection_fields(include_context)
+    var_defs = ','.join(f'$from{i}:DateTime!,$to{i}:DateTime!' for i in range(len(windows)))
+    selections = ' '.join(f'y{i}: contributionsCollection(from:$from{i},to:$to{i}) {{ {fields} }}' for i in range(len(windows)))
+    query = f'query($login:String!,{var_defs}) {{ user(login:$login) {{ {selections} }} }}'
+    command = ['gh', 'api', 'graphql', '-f', 'query=' + query, '-f', 'login=' + username]
+    for i, (window_start, window_end) in enumerate(windows):
+        command.extend(['-f', f'from{i}={window_start}T00:00:00Z', '-f', f'to{i}={window_end}T23:59:59Z'])
+    result = subprocess.run(command, capture_output=True, text=True)
+    raw = _parse_graphql_response(result, allow_split=True)
+    user = raw['data']['user']
+    responses = []
+    for i in range(len(windows)):
+        alias = f'y{i}'
+        if alias not in user or not isinstance(user[alias], dict):
+            raise ValueError('GitHub returned incomplete batched contribution data; no report was written.')
+        responses.append({'data': {'user': {'contributionsCollection': user[alias]}}})
+    return responses
+
+
+def _fetch_window_chunk(username, chunk, include_context=False):
+    try:
+        return query_github_batch(username, chunk, include_context=include_context)
+    except BatchLimitError:
+        if len(chunk) <= 1:
+            raise
+        mid = len(chunk) // 2
+        return _fetch_window_chunk(username, chunk[:mid], include_context=include_context) + _fetch_window_chunk(username, chunk[mid:], include_context=include_context)
+
+
+def collect_windows(username, windows, include_context=False, demo_mode=False):
+    if demo_mode:
+        return [demo(username, window_start.year, str(window_end)) for window_start, window_end in windows]
+    batch_size = CONTEXT_BATCH_SIZE if include_context else BATCH_SIZE
+    raws = []
+    for offset in range(0, len(windows), batch_size):
+        raws.extend(_fetch_window_chunk(username, windows[offset:offset + batch_size], include_context=include_context))
+    return raws
 
 
 def demo(username, year, as_of):
@@ -191,10 +309,12 @@ def main(argv=None):
             raise ValueError('Unknown category. Choose commits,prs,issues,reviews,repos.')
         if args.exclude_bots and args.username.lower().endswith('[bot]'):
             raise ValueError('Bot account excluded.')
-        parts = []
-        for window_start, window_end in year_windows(start, actual_end):
-            raw = demo(args.username, window_start.year, str(window_end)) if args.demo else query_github(args.username, window_start.year, str(window_end), str(window_start), **({'include_context': True} if args.include_context else {}))
-            parts.append(normalize(raw, args.username, window_start.year, str(window_end), args.scope, args.include, args.exclude, args.include_org, args.exclude_org, categories, args.exclude_forks, str(window_start), args.include_context))
+        windows = list(year_windows(start, actual_end))
+        raws = collect_windows(args.username, windows, include_context=args.include_context, demo_mode=args.demo)
+        parts = [
+            normalize(raw, args.username, window_start.year, str(window_end), args.scope, args.include, args.exclude, args.include_org, args.exclude_org, categories, args.exclude_forks, str(window_start), args.include_context)
+            for (window_start, window_end), raw in zip(windows, raws)
+        ]
         result = merge_period(parts, start, end, actual_end)
         if args.demo:
             result['notes'].insert(0, 'DEMO: synthetic activity; not real GitHub statistics.')

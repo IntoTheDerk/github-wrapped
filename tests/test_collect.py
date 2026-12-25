@@ -1,5 +1,8 @@
+from datetime import date
 import importlib.util
+import json
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -83,18 +86,246 @@ class CollectorTests(unittest.TestCase):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 c.resolve_period(**kwargs)
 
+    def _window_collection(self, commits, *, month=None, day_count=0, restricted=0, extra_repos=0, languages=None, topics=None):
+        c_data = {field: [] for field in c.CATEGORIES.values()}
+        c_data['restrictedContributionsCount'] = restricted
+        c_data['contributionCalendar'] = (
+            {'weeks': [{'contributionDays': [{'date': f'{month}-02', 'contributionCount': day_count}]}]}
+            if month else {'weeks': []}
+        )
+        repo = {'nameWithOwner': 'example/constellation', 'isPrivate': False, 'isFork': False}
+        if languages is not None:
+            repo['languages'] = {'nodes': [{'name': name} for name in languages]}
+        if topics is not None:
+            repo['repositoryTopics'] = {'nodes': [{'topic': {'name': name}} for name in topics]}
+        c_data[c.CATEGORIES['commits']].append({'repository': repo, 'contributions': {'totalCount': commits}})
+        for idx in range(extra_repos):
+            c_data[c.CATEGORIES['commits']].append({
+                'repository': {'nameWithOwner': f'example/repo-{idx:03d}', 'isPrivate': False, 'isFork': False},
+                'contributions': {'totalCount': 1},
+            })
+        return c_data
+
+    def _batched_reply(self, collections):
+        user = {f'y{i}': data for i, data in enumerate(collections)}
+        return subprocess.CompletedProcess([], 0, json.dumps({'data': {'user': user}}), '')
+
+    def _single_reply(self, collection):
+        return subprocess.CompletedProcess([], 0, json.dumps({'data': {'user': {'contributionsCollection': collection}}}), '')
+
+    def _command_var(self, command, key):
+        prefix = f'{key}='
+        return next(arg[len(prefix):] for arg in command if arg.startswith(prefix))
+
     def test_cross_year_collection_windows_and_merge(self):
-        import json
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / 'range.json'
-            with patch.object(c, 'query_github', side_effect=lambda *args: self.fixture()) as query:
+            col = self.fixture()['data']['user']['contributionsCollection']
+            with patch.object(c.subprocess, 'run', return_value=self._batched_reply([col, col])) as run:
                 c.main(['--username', 'tester', '--from', '2024-12-30', '--to', '2025-01-02', '--output', str(path)])
-            self.assertEqual(query.call_args_list[0].args, ('tester', 2024, '2024-12-31', '2024-12-30'))
-            self.assertEqual(query.call_args_list[1].args, ('tester', 2025, '2025-01-02', '2025-01-01'))
+            self.assertEqual(run.call_count, 1)
+            command = run.call_args.args[0]
+            query = self._command_var(command, 'query')
+            self.assertIn('y0: contributionsCollection(from:$from0,to:$to0)', query)
+            self.assertIn('y1: contributionsCollection(from:$from1,to:$to1)', query)
+            self.assertEqual(self._command_var(command, 'from0'), '2024-12-30T00:00:00Z')
+            self.assertEqual(self._command_var(command, 'to0'), '2024-12-31T23:59:59Z')
+            self.assertEqual(self._command_var(command, 'from1'), '2025-01-01T00:00:00Z')
+            self.assertEqual(self._command_var(command, 'to1'), '2025-01-02T23:59:59Z')
             result = json.loads(path.read_text())
             self.assertEqual(result['metrics']['commits'], 846)
             self.assertEqual(len(result['repositories']), 2)
             self.assertEqual(result['period'], dict(start='2024-12-30', end='2025-01-02', actual_end='2025-01-02', label='2024–2025'))
+
+    def test_single_year_uses_existing_single_window_query(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'single.json'
+            col = self._window_collection(42)
+            with patch.object(c.subprocess, 'run', return_value=self._single_reply(col)) as run:
+                c.main(['--username', 'tester', '--year', '2025', '--output', str(path)])
+            self.assertEqual(run.call_count, 1)
+            command = run.call_args.args[0]
+            query = self._command_var(command, 'query')
+            self.assertIn('query($login:String!,$from:DateTime!,$to:DateTime!)', query)
+            self.assertNotIn('y0:', query)
+            self.assertEqual(self._command_var(command, 'from'), '2025-01-01T00:00:00Z')
+            self.assertEqual(self._command_var(command, 'to'), '2025-12-31T23:59:59Z')
+            self.assertEqual(json.loads(path.read_text())['metrics']['commits'], 42)
+
+    def test_batch_chunk_counts_default_and_include_context(self):
+        windows = list(c.year_windows(date(2017, 1, 1), date(2025, 12, 31)))
+        self.assertEqual(len(windows), 9)
+
+        default_sizes = []
+        def fake_default(command, capture_output=True, text=True):
+            query = self._command_var(command, 'query')
+            count = query.count('contributionsCollection(')
+            default_sizes.append(count)
+            return self._batched_reply([self._window_collection(1) for _ in range(count)])
+
+        with patch.object(c.subprocess, 'run', side_effect=fake_default):
+            default_raws = c.collect_windows('tester', windows, include_context=False)
+        self.assertEqual(len(default_raws), 9)
+        self.assertEqual(default_sizes, [3, 3, 3])
+
+        context_sizes = []
+        def fake_context(command, capture_output=True, text=True):
+            query = self._command_var(command, 'query')
+            count = query.count('contributionsCollection(')
+            context_sizes.append(count)
+            self.assertIn('languages(first:5)', query)
+            self.assertIn('repositoryTopics(first:10)', query)
+            if count == 1:
+                return self._single_reply(self._window_collection(1))
+            return self._batched_reply([self._window_collection(1) for _ in range(count)])
+
+        with patch.object(c.subprocess, 'run', side_effect=fake_context):
+            context_raws = c.collect_windows('tester', windows, include_context=True)
+        self.assertEqual(len(context_raws), 9)
+        self.assertEqual(context_sizes, [2, 2, 2, 2, 1])
+
+    def test_missing_alias_and_partial_errors_rejected(self):
+        windows = list(c.year_windows(date(2023, 1, 1), date(2025, 12, 31)))
+        col = self._window_collection(10)
+        bad_payloads = [
+            json.dumps({'data': {'user': {'y0': col, 'y1': col}}}),
+            json.dumps({'data': {'user': {'y0': col, 'y1': None, 'y2': col}}}),
+            json.dumps({'data': {'user': {'y0': col, 'y1': 'invalid', 'y2': col}}}),
+            json.dumps({'data': {'user': {'y0': col, 'y1': col, 'y2': col}}, 'errors': [{'type': 'INTERNAL', 'message': 'partial failure'}]}),
+        ]
+        for payload in bad_payloads:
+            with self.subTest(payload=payload[:60]):
+                with patch.object(c.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, payload, '')) as run:
+                    with self.assertRaises(ValueError):
+                        c.collect_windows('tester', windows)
+                self.assertEqual(run.call_count, 1)
+
+    def test_resource_limit_splits_recursively_to_single_year_and_discards_partial_data(self):
+        windows = list(c.year_windows(date(2023, 1, 1), date(2025, 12, 31)))
+        by_start = {
+            '2023-01-01T00:00:00Z': self._window_collection(101),
+            '2024-01-01T00:00:00Z': self._window_collection(202),
+            '2025-01-01T00:00:00Z': self._window_collection(303),
+        }
+        seen_counts = []
+
+        def fake_run(command, capture_output=True, text=True):
+            query = self._command_var(command, 'query')
+            count = query.count('contributionsCollection(')
+            seen_counts.append(count)
+            if count == 3:
+                return subprocess.CompletedProcess([], 0, json.dumps({
+                    'data': {'user': {'y0': self._window_collection(99999)}},
+                    'errors': [{'type': 'MAX_NODE_LIMIT_EXCEEDED', 'message': 'This query requests up to 600000 possible nodes which exceeds the maximum limit of 500000.'}],
+                }), '')
+            if count == 2:
+                return subprocess.CompletedProcess([], 1, '', 'gh: HTTP 504: Gateway Timeout')
+            start = self._command_var(command, 'from')
+            return self._single_reply(by_start[start])
+
+        with patch.object(c.subprocess, 'run', side_effect=fake_run):
+            raws = c.collect_windows('tester', windows)
+        self.assertEqual(seen_counts, [3, 1, 2, 1, 1])
+        counts = [r['data']['user']['contributionsCollection'][c.CATEGORIES['commits']][0]['contributions']['totalCount'] for r in raws]
+        self.assertEqual(counts, [101, 202, 303])
+
+    def test_non_splittable_errors_fail_closed_without_splitting(self):
+        windows = list(c.year_windows(date(2023, 1, 1), date(2025, 12, 31)))
+        cases = [
+            ('auth_401', subprocess.CompletedProcess([], 1, '', 'gh: HTTP 401: Bad credentials')),
+            ('forbidden_403', subprocess.CompletedProcess([], 1, '', 'gh: HTTP 403: Forbidden')),
+            ('rate_limit_stderr', subprocess.CompletedProcess([], 1, '', 'gh: API rate limit exceeded')),
+            ('rate_limit_429', subprocess.CompletedProcess([], 1, '', 'gh: HTTP 429: Too Many Requests')),
+            ('rate_limit_graphql', subprocess.CompletedProcess([], 0, json.dumps({'data': None, 'errors': [{'type': 'RATE_LIMITED', 'message': 'API rate limit exceeded'}]}), '')),
+            ('mixed_limit_and_rate', subprocess.CompletedProcess([], 0, json.dumps({'errors': [{'type': 'RESOURCE_LIMITS_EXCEEDED', 'message': 'Resource limits exceeded'}, {'type': 'RATE_LIMITED', 'message': 'API rate limit exceeded'}]}), '')),
+            ('unknown_user_null', subprocess.CompletedProcess([], 0, json.dumps({'data': {'user': None}}), '')),
+            ('unknown_user_error', subprocess.CompletedProcess([], 0, json.dumps({'data': None, 'errors': [{'type': 'NOT_FOUND', 'message': "Could not resolve to a User with the login of 'nope'."}]}), '')),
+            ('malformed_json', subprocess.CompletedProcess([], 0, '{not valid json', '')),
+            ('non_dict_json', subprocess.CompletedProcess([], 0, '[]', '')),
+            ('missing_data', subprocess.CompletedProcess([], 0, json.dumps({'data': None}), '')),
+            ('stderr_403_stdout_limit', subprocess.CompletedProcess([], 1, json.dumps({'errors': [{'type': 'RESOURCE_LIMITS_EXCEEDED', 'message': 'Resource limits exceeded'}]}), 'gh: HTTP 403')),
+        ]
+        for name, reply in cases:
+            with self.subTest(case=name):
+                with patch.object(c.subprocess, 'run', return_value=reply) as run:
+                    with self.assertRaises(ValueError):
+                        c.collect_windows('tester', windows)
+                self.assertEqual(run.call_count, 1)
+
+    def test_late_chunk_failure_preserves_existing_force_output(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'report.json'
+            path.write_text('{"preserved": true}\n', encoding='utf-8')
+            calls = []
+
+            def fake_run(command, capture_output=True, text=True):
+                calls.append(command)
+                if len(calls) == 1:
+                    return self._batched_reply([self._window_collection(10) for _ in range(3)])
+                return subprocess.CompletedProcess([], 1, '', 'gh: API rate limit exceeded')
+
+            with patch.object(c.subprocess, 'run', side_effect=fake_run):
+                with self.assertRaises(SystemExit) as exc:
+                    c.main(['--username', 'tester', '--from', '2020-01-01', '--to', '2025-12-31', '--force', '--output', str(path)])
+            self.assertEqual(exc.exception.code, 1)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(path.read_text(encoding='utf-8'), '{"preserved": true}\n')
+
+    def test_batched_output_byte_identical_to_sequential_and_renders_in_node(self):
+        per_year = {
+            2021: self._window_collection(10, month='2021-03', day_count=12, restricted=2, languages=['Python'], topics=['cli']),
+            2022: self._window_collection(20, month='2022-06', day_count=25, extra_repos=99, languages=['TypeScript'], topics=['sdk']),
+            2023: self._window_collection(30, month='2023-09', day_count=31, restricted=0, languages=['Python'], topics=['analytics']),
+            2024: self._window_collection(40, month='2024-11', day_count=44, restricted=1, languages=['Rust'], topics=['cli']),
+            2025: self._window_collection(50, month='2025-02', day_count=55, restricted=0, languages=['Go'], topics=['api']),
+        }
+        windows = list(c.year_windows(date(2021, 1, 1), date(2025, 12, 31)))
+        seq_parts = [
+            c.normalize({'data': {'user': {'contributionsCollection': per_year[w_start.year]}}}, 'tester', w_start.year, str(w_end), 'all', categories=set((*c.CATEGORIES, 'repositories')), start_date=str(w_start), include_context=True)
+            for w_start, w_end in windows
+        ]
+        expected_json = json.dumps(c.merge_period(seq_parts, date(2021, 1, 1), date(2026, 6, 30), date(2025, 12, 31)), indent=2) + '\n'
+
+        def fake_run(command, capture_output=True, text=True):
+            query = self._command_var(command, 'query')
+            count = query.count('contributionsCollection(')
+            if count == 1:
+                year = int(self._command_var(command, 'from')[:4])
+                return self._single_reply(per_year[year])
+            cols = [per_year[int(self._command_var(command, f'from{i}')[:4])] for i in range(count)]
+            return self._batched_reply(cols)
+
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'batched.json'
+            real_resolve = c.resolve_period
+            with patch.object(c, 'resolve_period', side_effect=lambda *args, **kwargs: real_resolve(*args, today=date(2025, 12, 31), **kwargs)):
+                with patch.object(c.subprocess, 'run', side_effect=fake_run) as run:
+                    c.main(['--username', 'tester', '--from', '2021-01-01', '--to', '2026-06-30', '--scope', 'all', '--include-context', '--output', str(path)])
+            self.assertEqual(run.call_count, 3)
+            actual_json = path.read_text(encoding='utf-8')
+            self.assertEqual(actual_json, expected_json)
+            parsed = json.loads(actual_json)
+            self.assertTrue(parsed['coverage']['repository_limit_reached'])
+            self.assertTrue(parsed['coverage']['restricted_details_missing'])
+            self.assertTrue(parsed['coverage']['calendar_included'])
+            self.assertEqual(parsed['period']['actual_end'], '2025-12-31')
+            self.assertIn('Requested period extends beyond today; activity stops at the actual_end date.', parsed['notes'])
+            self.assertIn('Range collected in disjoint calendar-year windows; repository limits apply separately to each window.', parsed['notes'])
+
+            render_mjs = Path(__file__).parents[1] / 'scripts' / 'render.mjs'
+            if shutil.which('node') and (Path(__file__).parents[1] / 'node_modules' / 'simple-icons').exists():
+                script = (
+                    f"import fs from 'node:fs'; import assert from 'node:assert/strict';"
+                    f"import {{sanitize, buildHtml}} from {json.dumps(render_mjs.as_uri())};"
+                    f"const data = JSON.parse(fs.readFileSync({json.dumps(str(path))}, 'utf8'));"
+                    f"const html = buildHtml(sanitize(data));"
+                    f"assert.ok(html.includes('2021–2026'));"
+                    f"assert.ok(html.includes('truncated'));"
+                    f"assert.ok(html.includes('restricted by GitHub'));"
+                    f"assert.ok(html.includes('2025-12-31'));"
+                )
+                proc = subprocess.run(['node', '--input-type=module', '-e', script], capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_api_query_uses_inclusive_custom_window(self):
         import json
