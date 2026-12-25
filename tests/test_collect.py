@@ -369,6 +369,47 @@ class CollectorTests(unittest.TestCase):
         counts = [r['data']['user']['contributionsCollection'][c.CATEGORIES['commits']][0]['contributions']['totalCount'] for r in raws]
         self.assertEqual(counts, [101, 202, 303])
 
+    def test_nonzero_non_json_or_non_dict_stdout_with_504_fails_closed(self):
+        windows = list(c.year_windows(date(2023, 1, 1), date(2025, 12, 31)))
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'report.json'
+            path.write_text('{"preserved": true}\n', encoding='utf-8')
+            reply = subprocess.CompletedProcess([], 1, 'not-json', 'gh: HTTP 504: Gateway Timeout')
+            with patch.object(c.subprocess, 'run', return_value=reply) as run:
+                with self.assertRaises(SystemExit) as exc:
+                    c.main(['--username', 'tester', '--from', '2023-01-01', '--to', '2025-12-31', '--force', '--output', str(path)])
+            self.assertEqual(exc.exception.code, 1)
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(path.read_text(encoding='utf-8'), '{"preserved": true}\n')
+
+        reply_non_dict = subprocess.CompletedProcess([], 1, '[]', 'gh: HTTP 504: Gateway Timeout')
+        with patch.object(c.subprocess, 'run', return_value=reply_non_dict) as run:
+            with self.assertRaises(ValueError):
+                c.collect_windows('tester', windows)
+        self.assertEqual(run.call_count, 1)
+
+    def test_empty_stdout_with_504_still_splits_and_succeeds(self):
+        windows = list(c.year_windows(date(2024, 1, 1), date(2025, 12, 31)))
+        by_start = {
+            '2024-01-01T00:00:00Z': self._window_collection(24),
+            '2025-01-01T00:00:00Z': self._window_collection(25),
+        }
+        seen_counts = []
+
+        def fake_run(command, capture_output=True, text=True):
+            query = self._command_var(command, 'query')
+            count = query.count('contributionsCollection(')
+            seen_counts.append(count)
+            if count == 2:
+                return subprocess.CompletedProcess([], 1, '', 'gh: HTTP 504: Gateway Timeout')
+            return self._single_reply(by_start[self._command_var(command, 'from')])
+
+        with patch.object(c.subprocess, 'run', side_effect=fake_run):
+            raws = c.collect_windows('tester', windows)
+        self.assertEqual(seen_counts, [2, 1, 1])
+        counts = [r['data']['user']['contributionsCollection'][c.CATEGORIES['commits']][0]['contributions']['totalCount'] for r in raws]
+        self.assertEqual(counts, [24, 25])
+
     def test_non_splittable_errors_fail_closed_without_splitting(self):
         windows = list(c.year_windows(date(2023, 1, 1), date(2025, 12, 31)))
         cases = [

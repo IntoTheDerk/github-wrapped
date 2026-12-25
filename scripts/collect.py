@@ -215,20 +215,14 @@ def _parse_graphql_response(result, allow_split=False):
             stderr = result.stderr or ''
             stdout = result.stdout or ''
             if not NON_SPLITTABLE_RE.search(stderr):
-                parsed = False
-                error_payload = None
                 if stdout.strip():
                     try:
                         error_payload = json.loads(stdout)
-                        parsed = True
                     except (json.JSONDecodeError, TypeError):
-                        pass
-                if parsed:
+                        error_payload = None
                     if isinstance(error_payload, dict):
                         _check_graphql_errors(error_payload, allow_split=True)
-                        if _is_splittable_limit_text(stderr):
-                            raise BatchLimitError('GitHub batched query hit a limit; retrying with smaller windows.')
-                elif not NON_SPLITTABLE_RE.search(stdout) and _is_splittable_limit_text(stderr):
+                elif _is_splittable_limit_text(stderr):
                     raise BatchLimitError('GitHub batched query hit a limit; retrying with smaller windows.')
         raise ValueError('GitHub request failed. Check gh auth status, network connectivity, and account permissions. No report was written.')
     try:
