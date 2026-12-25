@@ -1,5 +1,12 @@
 name: Tests
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 jobs:
@@ -15,6 +22,69 @@ jobs:
         with:
           python-version: '3.12'
       - run: npm ci
-      - run: npx playwright install --with-deps chromium
-      - run: python3 -m unittest discover -s tests -p 'test_*.py'
-      - run: node --test tests/*.test.mjs
+      - name: Read Playwright version
+        id: playwright
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./package-lock.json').packages['node_modules/playwright'].version")
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+      - name: Cache Playwright Chromium
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ runner.arch }}-chromium-shell-${{ steps.playwright.outputs.version }}
+      - name: Install Playwright Chromium headless shell
+        env:
+          CACHE_HIT: ${{ steps.playwright-cache.outputs.cache-hit }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          find_shell() {
+            if [[ -d "$HOME/.cache/ms-playwright" ]]; then
+              find "$HOME/.cache/ms-playwright" -maxdepth 4 -type f \( -name chrome-headless-shell -o -name headless_shell \) -perm -0100 -print -quit
+            fi
+          }
+          if [[ "$CACHE_HIT" != "true" ]]; then
+            npx playwright install --only-shell chromium
+          fi
+          bin=$(find_shell)
+          if [[ -z "$bin" && "$CACHE_HIT" == "true" ]]; then
+            npx playwright install --only-shell chromium
+            bin=$(find_shell)
+          fi
+          if [[ -z "$bin" ]] || ! ldd_out=$(ldd "$bin" 2>&1) || [[ "$ldd_out" == *"not found"* ]]; then
+            npx playwright install-deps chromium
+          fi
+      - name: Run Python and Node test suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmp_dir=$(mktemp -d)
+          trap 'rm -rf "$tmp_dir"' EXIT
+
+          python3 -m unittest discover -s tests -p 'test_*.py' >"$tmp_dir/python.log" 2>&1 &
+          py_pid=$!
+
+          node --test tests/*.test.mjs >"$tmp_dir/node.log" 2>&1 &
+          node_pid=$!
+
+          py_rc=0
+          wait "$py_pid" || py_rc=$?
+
+          node_rc=0
+          wait "$node_pid" || node_rc=$?
+
+          echo "::group::Python unittest"
+          cat "$tmp_dir/python.log"
+          echo "::endgroup::"
+
+          echo "::group::Node tests"
+          cat "$tmp_dir/node.log"
+          echo "::endgroup::"
+
+          if (( py_rc != 0 || node_rc != 0 )); then
+            echo "Test failure (python=$py_rc, node=$node_rc)" >&2
+            exit 1
+          fi

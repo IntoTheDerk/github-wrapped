@@ -50,8 +50,48 @@ jobs:
         with:
           python-version: '3.12'
       - run: npm ci
-      - run: npx playwright install --with-deps chromium
-      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Read Playwright version
+        id: playwright
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./package-lock.json').packages['node_modules/playwright'].version")
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+      - name: Cache Playwright Chromium
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ runner.arch }}-chromium-shell-${{ steps.playwright.outputs.version }}
+      - name: Install Playwright Chromium headless shell
+        env:
+          CACHE_HIT: ${{ steps.playwright-cache.outputs.cache-hit }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          find_shell() {
+            if [[ -d "$HOME/.cache/ms-playwright" ]]; then
+              find "$HOME/.cache/ms-playwright" -maxdepth 4 -type f \( -name chrome-headless-shell -o -name headless_shell \) -perm -0100 -print -quit
+            fi
+          }
+          if [[ "$CACHE_HIT" != "true" ]]; then
+            npx playwright install --only-shell chromium
+          fi
+          bin=$(find_shell)
+          if [[ -z "$bin" && "$CACHE_HIT" == "true" ]]; then
+            npx playwright install --only-shell chromium
+            bin=$(find_shell)
+          fi
+          if [[ -z "$bin" ]] || ! ldd_out=$(ldd "$bin" 2>&1) || [[ "$ldd_out" == *"not found"* ]]; then
+            npx playwright install-deps chromium
+          fi
+      - name: Install ffmpeg if missing
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
       - name: Collect public activity
         env:
           GH_TOKEN: ${{ github.token }}
