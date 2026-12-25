@@ -46,10 +46,23 @@ export function sanitizeInsights(raw, source, {includePrivateInsights=false,show
  if(raw.sensitivity==='private' && (source.scope==='public' || !includePrivateInsights)) return null;
  const selected=new Map(source.repositories.map((repo,i)=>[`repository:${repo.name}`,{...repo,label:repo.private&&!showPrivateNames?`Private project ${source.repositories.slice(0,i+1).filter(r=>r.private).length}`:repo.name}]));
  const metrics=Object.keys(source.metrics);
+ const privateLabels=new Map();
+ const privateEntries=[...selected]
+  .filter(([,repo])=>repo.private&&!showPrivateNames)
+  .map(([ref,repo])=>[ref.slice(11).replace(/[\u0000-\u001f\u007f]/g,''),repo.label])
+  .filter(([name])=>name.length>0)
+  .sort(([a],[b])=>b.length-a.length);
+ for(const [name,label] of privateEntries) {
+  const key=name.toLowerCase();
+  if(!privateLabels.has(key)) privateLabels.set(key,label);
+ }
+ const privatePattern=privateLabels.size
+  ? new RegExp([...privateLabels.keys()].map(name=>name.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')).join('|'),'gi')
+  : null;
  const safeText=(value,max)=>{
-  let result=text(value,max);
-  for(const [ref,repo] of selected) if(repo.private&&!showPrivateNames) result=result.replace(new RegExp(ref.slice(11).replace(/[.*+?^${}()|[\]\\]/g,'\\$&'),'gi'),repo.label);
-  return result;
+  let result=String(value??'').replace(/[\u0000-\u001f\u007f]/g,'');
+  if(privatePattern) result=result.replace(privatePattern,match=>privateLabels.get(match.toLowerCase()));
+  return text(result,max);
  };
  const evidence=refs=>{
   if(!Array.isArray(refs)||refs.length===0) throw new Error('Each AI insight and platform needs selected evidence references.');
