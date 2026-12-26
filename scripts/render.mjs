@@ -44,7 +44,11 @@ export function sanitizeInsights(raw, source, {includePrivateInsights=false,show
  if(raw.schema_version!==1 || !['public','private'].includes(raw.sensitivity)) throw new Error('Insights require schema_version 1 and public/private sensitivity.');
  if(raw.sensitivity==='public' && source.scope!=='public') throw new Error('Public AI insights require a public-scope collection; recollect public data or mark the narrative private.');
  if(raw.sensitivity==='private' && (source.scope==='public' || !includePrivateInsights)) return null;
- const selected=new Map(source.repositories.map((repo,i)=>[`repository:${repo.name}`,{...repo,label:repo.private&&!showPrivateNames?`Private project ${source.repositories.slice(0,i+1).filter(r=>r.private).length}`:repo.name}]));
+ let privateIndex=0;
+ const selected=new Map(source.repositories.map(repo=>[
+  `repository:${repo.name}`,
+  {...repo,label:repo.private&&!showPrivateNames?`Private project ${++privateIndex}`:repo.name}
+ ]));
  const metrics=Object.keys(source.metrics);
  const privateLabels=new Map();
  const privateEntries=[...selected]
