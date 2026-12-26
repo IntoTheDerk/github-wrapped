@@ -15,6 +15,14 @@ const publicSource={...source,scope:'public',repositories:source.repositories.fi
 const narrative={schema_version:1,sensitivity:'public',headline:'The <script>builder</script>',tagline:'Small commits, wider orbit.',archetype:'The systems builder',insights:[{title:'Connected the layers',body:'You worked across a growing collection.',evidence:['metrics.commits','repository:public/repo']}],platforms:[{id:'typescript',evidence:['repository:public/repo']},{id:'https://evil.invalid/logo.svg',evidence:['metrics.commits']}]};
 test('AI prose escaped and logos only from trusted canonical allowlist',()=>{const data=sanitize(source);data.insights=sanitizeInsights(narrative,publicSource);const html=buildHtml(data);assert.ok(html.includes('&lt;script&gt;builder&lt;/script&gt;'));assert.ok(!html.includes('<script>'));assert.ok(html.includes('TypeScript'));assert.ok(!html.includes('evil.invalid'));assert.ok(html.includes('AI INTERPRETATION'));});
 test('private AI narratives require explicit opt-in and never enter public scope',()=>{const privateNarrative={...narrative,sensitivity:'private',headline:'secret/company builds'};assert.equal(sanitizeInsights(privateNarrative,source),null);const approved=sanitizeInsights(privateNarrative,source,{includePrivateInsights:true});assert.ok(approved.headline.includes('Private project 1'));assert.equal(sanitizeInsights(privateNarrative,{...source,scope:'public'},{includePrivateInsights:true}),null);});
+test('private evidence and prose use the same numbering as the report across public rows',()=>{
+ const mixed={...source,repositories:[source.repositories[0],source.repositories[1],{name:'other/team',private:true,commits:7}]};
+ const story={schema_version:1,sensitivity:'private',headline:'other/team and secret/company',
+  insights:[{evidence:['repository:other/team','repository:public/repo']}]};
+ const result=sanitizeInsights(story,mixed,{includePrivateInsights:true});
+ assert.equal(result.headline,'Private project 2 and Private project 1');
+ assert.deepEqual(result.insights[0].evidence,['Private project 2 · 7 captured events','public/repo · 3 captured events']);
+});
 test('AI evidence cannot cite excluded or private data in public prose',()=>{assert.throws(()=>sanitizeInsights({...narrative,insights:[{...narrative.insights[0],evidence:['repository:secret/company']}]},{...source,scope:'public'}),/cannot cite private/);assert.throws(()=>sanitizeInsights({...narrative,insights:[{...narrative.insights[0],evidence:['repository:excluded/repo']}]},publicSource),/outside the selected/);});
 test('branding flag removes platform badges',()=>{assert.deepEqual(sanitizeInsights(narrative,publicSource,{noBranding:true}).platforms,[]);});
 
